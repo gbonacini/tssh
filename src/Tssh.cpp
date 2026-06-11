@@ -461,17 +461,6 @@ namespace tssh{
             0, sizeof(uint32_t), currentHashS.size());
       TRACE("* Calculated Hash - Len: " + to_string(currentHashCLen), &currentHashC);
 
-      TRACE("* Expected HMAC (from server): ");
-      {
-         size_t hmacStart = partialRead.size() - currentHashCLen;
-         for(size_t zi = 0; zi < currentHashCLen; zi++){
-            char hexbuf[4];
-            snprintf(hexbuf, sizeof(hexbuf), "%02x", partialRead[hmacStart + zi]);
-            cerr << hexbuf;
-         }
-         cerr << "\n";
-      }
-
       if(!equal(currentHashC.cbegin(), currentHashC.cend(),
           partialRead.cbegin() + safePtrdiff(partialRead.size() - currentHashCLen)))
             throw InetException("readSshEnc: Invalid Hash On Incoming Packet");
@@ -841,15 +830,6 @@ namespace tssh{
       // Compute shared secret (raw bytes)
       vector<uint8_t> sharedKeyRaw;
       crypto.ecdhGetSharedKey(sharedKeyRaw);
-
-      TRACE("* ECDH Shared Key (raw, 32 bytes): ", &sharedKeyRaw);
-      TRACE("* ECDH Shared Key (raw hex): ");
-      for(size_t zi = 0; zi < sharedKeyRaw.size(); zi++){
-         char hexbuf[4];
-         snprintf(hexbuf, sizeof(hexbuf), "%02x", sharedKeyRaw[zi]);
-         cerr << hexbuf;
-      }
-      cerr << "\n";
 
       // Store as mpint in sharedKey (for key derivation in createKeys)
       sharedKey.clear();
