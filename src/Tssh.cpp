@@ -744,28 +744,13 @@ namespace tssh{
                     get<BN_MODULUS>(dhReplyPacket), get<BN_EXPONENT>(dhReplyPacket));
 
       checkServerSignature();
-   
-      if(get<PACKET_LENGTH>(dhReplyPacket) < buffCopy.size()){
-         uint32_t next { charToUint32(buffCopy.data() + get<PACKET_LENGTH>(dhReplyPacket) +
-                         sizeof(uint32_t))};
-   
-         TRACE("* Next Len: " + to_string(next));
-       
-         try{ 
-            if(buffCopy.at(get<PACKET_LENGTH>(dhReplyPacket) + 2*sizeof(uint32_t) + sizeof(uint8_t)) 
-               != SSH_MSG_NEWKEYS ) {
-                  trace("Unexpected Packet Type: ", &buffCopy, 0, 0, 
-                        charToUint32(buffCopy.data()) + sizeof(uint32_t));
-                  throw InetException(string("checkServerDhReply: Invalid Packet type, expected: ") +
-                                      to_string(SSH_MSG_NEWKEYS) + " - Received: " +
-                                      to_string(buffCopy[get<PACKET_LENGTH>(dhReplyPacket) + 
-                                      sizeof(uint32_t) + sizeof(uint8_t)]));
-            }
-         }catch(...){
-            throw InetException("checkServerDhReply: b :  Invalid index.");
-         }
-      } else {
-         throw InetException("checkServerDhReply: SSH_MSG_NEWKEYS packet not received.");
+
+      // Read SSH_MSG_NEWKEYS packet (separate read after DH Reply)
+      readSsh();
+      if(buffCopy.at(PACKET_TYPE_OFFSET) != SSH_MSG_NEWKEYS) {
+         throw InetException(string("checkServerDhReply: Invalid Packet type, expected: ") +
+                             to_string(SSH_MSG_NEWKEYS) + " - Received: " +
+                             to_string(buffCopy.at(PACKET_TYPE_OFFSET)));
       }
 
       packetsRcvCount++;
