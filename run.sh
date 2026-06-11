@@ -1,10 +1,11 @@
 #!/bin/bash
 
-set -e
+set -eo
 
 chmod +x ./src/tssh
 
 source .env
 set +a
 
-./src/tssh -p 22 -l $USERNAME -d $HOST
+# ./src/tssh -p 22 -l "$TSSH_USERNAME" -d "$TSSH_HOST"
+./src/tssh -p 22 -l "$TSSH_USERNAME" "$TSSH_HOST"
