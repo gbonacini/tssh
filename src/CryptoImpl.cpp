@@ -94,8 +94,9 @@ namespace crypto{
    Crypto::Crypto(void) :
       kexalg(nullptr),  hKeyalg(nullptr),    macCtS(nullptr),  
       macStC(nullptr),  blkEncCtS(nullptr),  blkEncStC(nullptr),
+      ecdhKex(false), ecdhPkey(nullptr), ecdhPeerKey(nullptr),
       clientHKeyAlg        { "rsa-sha2-256", "ssh-rsa" },
-      clientKexAlg         { "diffie-hellman-group14-sha256", "diffie-hellman-group14-sha1"},
+      clientKexAlg         { "ecdh-sha2-nistp256", "diffie-hellman-group14-sha256", "diffie-hellman-group14-sha1"},
       clientMacCtSAlg      { "hmac-sha2-256", "hmac-sha1"},
       clientMacStCAlg      { "hmac-sha2-256", "hmac-sha1"},
       clientBlkEncStCAlg   { "aes128-ctr" },
@@ -158,6 +159,9 @@ namespace crypto{
       delete macStC;
       delete blkEncCtS;
       delete blkEncStC;
+
+      EVP_PKEY_free(ecdhPkey);
+      EVP_PKEY_free(ecdhPeerKey);
 
       EVP_cleanup();
       ERR_free_strings();
@@ -300,6 +304,134 @@ namespace crypto{
       return hKeyalg->getDhDescr();;
    }
 
+   bool Crypto::isEcdhKex(void) const noexcept{
+      return ecdhKex;
+   }
+
+   void Crypto::ecdhGenKey(vector<uint8_t>& pubKey) anyexcept{
+      EVP_PKEY_CTX* pctx { EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr) };
+      if(pctx == nullptr)
+         throw CryptoException(string("ecdhGenKey: EVP_PKEY_CTX_new_id failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+
+      if(EVP_PKEY_keygen_init(pctx) != 1){
+         EVP_PKEY_CTX_free(pctx);
+         throw CryptoException(string("ecdhGenKey: EVP_PKEY_keygen_init failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+
+      if(EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_X9_62_prime256v1) != 1){
+         EVP_PKEY_CTX_free(pctx);
+         throw CryptoException(string("ecdhGenKey: set_ec_paramgen_curve_nid failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+
+      if(EVP_PKEY_keygen(pctx, &ecdhPkey) != 1){
+         EVP_PKEY_CTX_free(pctx);
+         throw CryptoException(string("ecdhGenKey: EVP_PKEY_keygen failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+      EVP_PKEY_CTX_free(pctx);
+
+      // Encode public key as uncompressed EC point (0x04 + x + y)
+      size_t pubLen { 0 };
+      if(EVP_PKEY_get_octet_string_param(ecdhPkey, "pub", nullptr, 0, &pubLen) != 1)
+         throw CryptoException(string("ecdhGenKey: get pub len failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+
+      pubKey.resize(pubLen);
+      if(EVP_PKEY_get_octet_string_param(ecdhPkey, "pub", pubKey.data(), pubLen, &pubLen) != 1)
+         throw CryptoException(string("ecdhGenKey: get pub failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+
+      ecdhQc = pubKey;
+      TRACE("* ECDH Generated Q_C: ", &pubKey);
+   }
+
+   void Crypto::ecdhSetPeerKey(const vector<uint8_t>& peerKey) anyexcept{
+      // Create EC_KEY from the peer's uncompressed point
+      EC_KEY* ecKey = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+      if(ecKey == nullptr)
+         throw CryptoException(string("ecdhSetPeerKey: EC_KEY_new_by_curve_name failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+
+      const unsigned char* pdata = peerKey.data();
+      EC_POINT* point = EC_POINT_new(EC_KEY_get0_group(ecKey));
+      if(point == nullptr){
+         EC_KEY_free(ecKey);
+         throw CryptoException("ecdhSetPeerKey: EC_POINT_new failed.");
+      }
+
+      if(EC_POINT_oct2point(EC_KEY_get0_group(ecKey), point, pdata, peerKey.size(), nullptr) != 1){
+         EC_POINT_free(point);
+         EC_KEY_free(ecKey);
+         throw CryptoException(string("ecdhSetPeerKey: EC_POINT_oct2point failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+
+      if(EC_KEY_set_public_key(ecKey, point) != 1){
+         EC_POINT_free(point);
+         EC_KEY_free(ecKey);
+         throw CryptoException(string("ecdhSetPeerKey: EC_KEY_set_public_key failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+      EC_POINT_free(point);
+
+      ecdhPeerKey = EVP_PKEY_new();
+      if(ecdhPeerKey == nullptr){
+         EC_KEY_free(ecKey);
+         throw CryptoException("ecdhSetPeerKey: EVP_PKEY_new failed.");
+      }
+
+      if(EVP_PKEY_assign_EC_KEY(ecdhPeerKey, ecKey) != 1){
+         EC_KEY_free(ecKey);
+         throw CryptoException(string("ecdhSetPeerKey: EVP_PKEY_assign_EC_KEY failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+
+      TRACE("* ECDH Set Peer Q_S: ", &peerKey);
+   }
+
+   void Crypto::ecdhGetSharedKey(vector<uint8_t>& shared) anyexcept{
+      EVP_PKEY_CTX* pctx { EVP_PKEY_CTX_new(ecdhPkey, nullptr) };
+      if(pctx == nullptr)
+         throw CryptoException(string("ecdhGetSharedKey: CTX_new failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+
+      if(EVP_PKEY_derive_init(pctx) != 1){
+         EVP_PKEY_CTX_free(pctx);
+         throw CryptoException(string("ecdhGetSharedKey: derive_init failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+
+      if(EVP_PKEY_derive_set_peer(pctx, ecdhPeerKey) != 1){
+         EVP_PKEY_CTX_free(pctx);
+         throw CryptoException(string("ecdhGetSharedKey: derive_set_peer failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+
+      size_t sharedLen { 0 };
+      if(EVP_PKEY_derive(pctx, nullptr, &sharedLen) != 1){
+         EVP_PKEY_CTX_free(pctx);
+         throw CryptoException(string("ecdhGetSharedKey: derive (len) failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+
+      shared.resize(sharedLen);
+      if(EVP_PKEY_derive(pctx, shared.data(), &sharedLen) != 1){
+         EVP_PKEY_CTX_free(pctx);
+         throw CryptoException(string("ecdhGetSharedKey: derive failed: ") +
+                               ERR_error_string(ERR_get_error(), nullptr));
+      }
+      EVP_PKEY_CTX_free(pctx);
+
+      TRACE("* ECDH Shared Key: ", &shared);
+   }
+
+   const vector<uint8_t>& Crypto::getEcdhQc(void) const noexcept{
+      return ecdhQc;
+   }
+
    BIGNUM* Crypto::getE(void) const noexcept{
       return hKeyalg->getE();
    }
@@ -317,7 +449,7 @@ namespace crypto{
       size_t  idx   { 0 };
       for(auto i {clientKexAlg.cbegin()}; i != clientKexAlg.cend(); ++i){
          if(serverKexAlg->find(*i) != serverKexAlg->end()){
-    	      found  = true;
+      	      found  = true;
             break;
          }
          idx++;
@@ -327,12 +459,17 @@ namespace crypto{
 
       switch(idx){
         case 0:
-           kexalg = new CryptoDHG14Sha256();
-           TRACE("* DH Selected: diffie-hellman-group14-sha256");
+           kexalg = new CryptoEcdhSha2Nistp256();
+           ecdhKex = true;
+           TRACE("* KEX Selected: ecdh-sha2-nistp256");
         break;
         case 1:
+           kexalg = new CryptoDHG14Sha256();
+           TRACE("* KEX Selected: diffie-hellman-group14-sha256");
+        break;
+        case 2:
            kexalg = new CryptoDHG14Sha1();
-           TRACE("* DH Selected: diffie-hellman-group14-sha1");
+           TRACE("* KEX Selected: diffie-hellman-group14-sha1");
         break;
         default:
            throw CryptoException("setKexAlg: Unsupported DH algorithm.");
@@ -543,6 +680,24 @@ namespace crypto{
    }
 
    size_t CryptoDHG14Sha256::getDhHashSize(void) const noexcept{
+      return sha256Len;
+   }
+
+   CryptoEcdhSha2Nistp256::CryptoEcdhSha2Nistp256(void)
+      : sha256Len {SHA256_DIGEST_LENGTH}
+   {}
+
+   CryptoEcdhSha2Nistp256::~CryptoEcdhSha2Nistp256(void){ }
+
+   void CryptoEcdhSha2Nistp256::dhHash(vector<uint8_t>& buff, vector<uint8_t>& hash) const noexcept{
+      static_cast<void>(SHA256(buff.data(), buff.size(), hash.data()));
+   }
+
+   void CryptoEcdhSha2Nistp256::dhHash(vector<uint8_t>& buff, uint8_t* hash) const noexcept{
+      static_cast<void>(SHA256(buff.data(), buff.size(), hash));
+   }
+
+   size_t CryptoEcdhSha2Nistp256::getDhHashSize(void) const noexcept{
       return sha256Len;
    }
 

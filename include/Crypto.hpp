@@ -103,6 +103,20 @@ namespace crypto {
          size_t    getDhHashSize(void)                          const noexcept  override;
    };
 
+   class CryptoEcdhSha2Nistp256 final : public CryptoDH{
+      private:
+         size_t      sha256Len;
+
+      public: 
+         CryptoEcdhSha2Nistp256(void);
+         ~CryptoEcdhSha2Nistp256(void)                                           override;
+         void      dhHash(std::vector<uint8_t>& buff,
+                          std::vector<uint8_t>& hash)           const noexcept  override;
+         void      dhHash(std::vector<uint8_t>& buff,
+                          uint8_t* hash)                        const noexcept  override;
+         size_t    getDhHashSize(void)                          const noexcept  override;
+   };
+
    class CryptoHKeyAlg{
       public:   
          virtual               ~CryptoHKeyAlg(void)                           = 0;
@@ -294,6 +308,7 @@ namespace crypto {
          CryptoMacStC*                    macStC;
          CryptoBlkEncCtS*                 blkEncCtS;
          CryptoBlkEncStC*                 blkEncStC;
+         bool                             ecdhKex;
 
          const std::vector<std::string>   clientHKeyAlg,
                                           clientKexAlg,
@@ -327,6 +342,10 @@ namespace crypto {
                                           comprAlgsStCString,
                                           langCtSString,
                                           langStCString;
+
+         EVP_PKEY*                        ecdhPkey;
+         EVP_PKEY*                        ecdhPeerKey;
+         std::vector<uint8_t>             ecdhQc;
 
          void   setHKeyAlg(void)                                        anyexcept;
          size_t setKexAlg(void)                                         anyexcept;
@@ -399,6 +418,12 @@ namespace crypto {
                                    std::vector<uint8_t>& iv)     const anyexcept;
          void           serverKeyHash(const conceptsLib::ConstantIterable auto& in, 
                                    std::vector<uint8_t> &out)    const anyexcept;
+         bool           isEcdhKex(void)                         const noexcept;
+         void           ecdhGenKey(std::vector<uint8_t>& pubKey)       anyexcept;
+         void           ecdhSetPeerKey(const std::vector<uint8_t>& peerKey) anyexcept;
+         void           ecdhGetSharedKey(std::vector<uint8_t>& shared)          anyexcept;
+         const std::vector<uint8_t>&
+                        getEcdhQc(void)                         const noexcept;
    };
 
    extern template 
