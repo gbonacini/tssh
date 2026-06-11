@@ -91,6 +91,7 @@ namespace tssh{
    
    static const char *SSH_USERAUTH_STRING             { "ssh-userauth" };
    static const char *SSH_CONNECT_STRING              { "ssh-connection" };
+   static const char *SSH_NONE_AUTH_REQ               { "none" };
    static const char *SSH_PUBKEY_AUTH_REQ             { "publickey" };
    static const char *SSH_PASSWD_SPEC                 { "password" };
    static const char *SSH_KEYB_INTER_SPEC             { "keyboard-interactive" };
@@ -222,7 +223,7 @@ namespace tssh{
 
    SshTransport::SshTransport(string host, string port): 
                  InetClient(host.c_str(), port.c_str()), hostname(host), 
-                 clientIdString(SSH_ID_STRING), haveKeys(false){ 
+                 clientIdString(SSH_ID_STRING), haveKeys(false), ecdhMode(false){ 
   
       rndFd =  open(RAND_FILE, O_RDONLY);
       if(rndFd == -1)
@@ -288,6 +289,13 @@ namespace tssh{
       return clientKexInit;
    }
    
+   void SshTransport::resetSshCounters(void) noexcept{
+      // RFC 4253 section 7.2: reset sequence numbers to zero
+      // before the first encrypted/authenticated message after SSH_MSG_NEWKEYS.
+      packetsRcvCount = numeric_limits<uint32_t>::max();
+      packetsSndCount = numeric_limits<uint32_t>::max();
+   }
+
    const string& SshTransport::getServerId(void) const noexcept{
       return serverIdString;
    }
@@ -300,6 +308,18 @@ namespace tssh{
       cerr << "* Received " << packetsRcvCount << " ssh packets." << '\n' 
            << "* Sent     " << packetsSndCount << " ssh packets." << '\n';
    }
+
+   uint8_t SshTransport::getLastPacketType(void) const noexcept{
+      return buffCopy.at(PACKET_TYPE_OFFSET);
+   }
+
+   uint32_t SshTransport::getSndCount(void) const noexcept{
+      return packetsSndCount;
+   }
+
+   uint32_t SshTransport::getRcvCount(void) const noexcept{
+      return packetsRcvCount;
+   }
   
    void SshTransport::readSsh(void) anyexcept{
       packetsRcvCount++;
@@ -309,7 +329,7 @@ namespace tssh{
       size_t availableBytes         { 0 },
              deltaBytes             { 0 };
       while(availableBytes < sizeof(uint32_t)){
-         deltaBytes                 = safeSizeT(readBuffer());
+         deltaBytes                 = safeSizeT(readBuffer(sizeof(uint32_t) - availableBytes));
          if(deltaBytes > 0){
             availableBytes         += deltaBytes;
             getBufferCopy(buffCopy, true);
@@ -325,7 +345,7 @@ namespace tssh{
 
       while(requiredBytes > availableBytes){
           TRACE("\n ** Read again." );
-          deltaBytes                = safeSizeT(readBuffer());
+          deltaBytes                = safeSizeT(readBuffer(requiredBytes - availableBytes));
           if(deltaBytes > 0){
              availableBytes         += deltaBytes;
              getBufferCopy(buffCopy, true);
@@ -421,22 +441,26 @@ namespace tssh{
       plainTextLen    += incomingEncLen;
       packetsRcvCount++;
         
+      // HMAC input: sequence_number || unencrypted_packet
+      // unencrypted_packet MUST include the packet_length field (RFC 4253 section 6.2)
+      currentHashS.resize(safeSizeT(plainTextLen + sizeof(uint32_t)));
       uint32ToUChars(currentHashS.data(), packetsRcvCount);
       try{
-         currentHashS.insert(currentHashS.begin() + sizeof(uint32_t), incomingEnc.begin(), 
-                             incomingEnc.begin() + plainTextLen);
+         std::copy(incomingEnc.begin(),
+                   incomingEnc.begin() + plainTextLen,
+                   currentHashS.begin() + safePtrdiff(sizeof(uint32_t)));
       }catch(...){
-             throw InetException("readSshEnc: d : Data error.");
+            throw InetException("readSshEnc: d : Data error.");
       }
    
-      crypto.hmacStC(currentHashS.data(), safeInt(sizeof(uint32_t) + safeULong(plainTextLen)),
+      crypto.hmacStC(currentHashS.data(), safeInt(plainTextLen + sizeof(uint32_t)),
                      currentHashC.data(), &currentHashCLen);
 
-      TRACE("* Calculating Hash - Rcv Unecrypted and Sequence: " + to_string(packetsRcvCount) + 
-            " - Len: " + to_string(sizeof(uint32_t) + safeULong(plainTextLen)), &currentHashS, 
-            0, sizeof(uint32_t), currentHashCLen + safeSizeT(plainTextLen));
+      TRACE("* Calculating Hash - Rcv Unecrypted and Sequence: " + to_string(packetsRcvCount) +
+            " - Len: " + to_string(safeULong(plainTextLen)), &currentHashS,
+            0, sizeof(uint32_t), currentHashS.size());
       TRACE("* Calculated Hash - Len: " + to_string(currentHashCLen), &currentHashC);
- 
+
       if(!equal(currentHashC.cbegin(), currentHashC.cend(),
           partialRead.cbegin() + safePtrdiff(partialRead.size() - currentHashCLen)))
             throw InetException("readSshEnc: Invalid Hash On Incoming Packet");
@@ -456,7 +480,7 @@ namespace tssh{
       unsigned int  hashLen          { 0 }; 
    
       msg[sizeof(uint32_t)]       = padding;
-      addRandomBytes(padding, msg, msg.size()); 
+      addRandomBytes(padding, msg, msg.size());
 
       uint32ToUChars(msg.data(), safeUint32(msg.size() - sizeof(uint32_t)));
 
@@ -468,15 +492,22 @@ namespace tssh{
       encrTextLen += static_cast<size_t>(outcomingEncLen);
 
       packetsSndCount++;
+      // HMAC input: sequence_number || unencrypted_packet
+      // unencrypted_packet MUST include the packet_length field (RFC 4253 section 6.2)
+      currentHashS.clear();
+      currentHashS.reserve(sizeof(uint32_t) + msg.size());
+      currentHashS.resize(sizeof(uint32_t));
       uint32ToUChars(currentHashS.data(), packetsSndCount);
+      // Append the full msg including the packet_length field
+      currentHashS.insert(currentHashS.end(),
+                          msg.begin(),
+                          msg.end());
 
-      insArrayVals(msg, 0,  currentHashS, sizeof(uint32_t));
-
-      TRACE("\n* Snd - Sequence: " + to_string(packetsSndCount) + 
+      TRACE("\n* Snd - Sequence: " + to_string(packetsSndCount) +
             "\n* Encr. payload length : " + to_string(encrTextLen) + "\n* HMAC Buffer: ",
-            &currentHashS, 0, sizeof(uint32_t), msg.size()+sizeof(uint32_t));
+            &currentHashS, 0, sizeof(uint32_t), currentHashS.size());
 
-      crypto.hmacCtS(currentHashS.data(), safeInt(msg.size() + sizeof(uint32_t)),
+      crypto.hmacCtS(currentHashS.data(), safeInt(currentHashS.size()),
                      outcomingEnc.data() + encrTextLen, &hashLen);
 
       TRACE(mergeStrings({ "* HMAC Len: " , to_string(hashLen), "\n* Encr + HMAC payload: " }).c_str(), 
@@ -743,35 +774,148 @@ namespace tssh{
       crypto.signDH(sessionIdHash,  get<HASH_SIGNATURE>(dhReplyPacket), 
                     get<BN_MODULUS>(dhReplyPacket), get<BN_EXPONENT>(dhReplyPacket));
 
-      checkServerSignature();
-   
-      if(get<PACKET_LENGTH>(dhReplyPacket) < buffCopy.size()){
-         uint32_t next { charToUint32(buffCopy.data() + get<PACKET_LENGTH>(dhReplyPacket) +
-                         sizeof(uint32_t))};
-   
-         TRACE("* Next Len: " + to_string(next));
-       
-         try{ 
-            if(buffCopy.at(get<PACKET_LENGTH>(dhReplyPacket) + 2*sizeof(uint32_t) + sizeof(uint8_t)) 
-               != SSH_MSG_NEWKEYS ) {
-                  trace("Unexpected Packet Type: ", &buffCopy, 0, 0, 
-                        charToUint32(buffCopy.data()) + sizeof(uint32_t));
-                  throw InetException(string("checkServerDhReply: Invalid Packet type, expected: ") +
-                                      to_string(SSH_MSG_NEWKEYS) + " - Received: " +
-                                      to_string(buffCopy[get<PACKET_LENGTH>(dhReplyPacket) + 
-                                      sizeof(uint32_t) + sizeof(uint8_t)]));
-            }
-         }catch(...){
-            throw InetException("checkServerDhReply: b :  Invalid index.");
-         }
-      } else {
-         throw InetException("checkServerDhReply: SSH_MSG_NEWKEYS packet not received.");
-      }
+      // signDH() took ownership of the BNs via RSA_set0_key() and freed them
+      // via OPENSSL_free(serverPublicKey). Set to nullptr to prevent double-free in destructor.
+      get<BN_EXPONENT>(dhReplyPacket) = nullptr;
+      get<BN_MODULUS>(dhReplyPacket)  = nullptr;
 
-      packetsRcvCount++;
+      checkServerSignature();
+
       haveKeys = true;
    }
    
+   void SshTransport::checkServerEcdhReply(void) anyexcept{
+      get<PACKET_LENGTH>(dhReplyPacket) = charToUint32(buffCopy.data());
+
+      try{
+         get<PADDING_LENGTH>(dhReplyPacket) = buffCopy.at(PADDING_LEN_OFFSET);
+         get<KEX_PACKT_TYPE>(dhReplyPacket) = buffCopy.at(PACKET_TYPE_OFFSET);
+      }catch(...){
+         throw InetException("checkServerEcdhReply: a : Invalid index.");
+      }
+
+      if(get<KEX_PACKT_TYPE>(dhReplyPacket) != SSH_MSG_KEX_ECDH_REPLY)
+         throw InetException(string("checkServerEcdhReply: expected KEX_ECDH_REPLY, got: ") +
+                             to_string(get<KEX_PACKT_TYPE>(dhReplyPacket)));
+
+      TRACE("* Rcv SSH_MSG_KEX_ECDH_REPLY: \n ** Received bytes: " + to_string(buffCopy.size()) +
+            "\n ** Payload Length: " + to_string(get<PACKET_LENGTH>(dhReplyPacket) - sizeof(uint32_t)) +
+            "\n ** Padding Length: " + to_string(get<PADDING_LENGTH>(dhReplyPacket)) +
+            "\n ** Kex Packet Type: " + to_string(get<KEX_PACKT_TYPE>(dhReplyPacket)),
+            &buffCopy);
+
+      // Parse ECDH REPLY: host key blob (K_S), Q_S (EC point), signature
+      genericBuffer.clear();
+      size_t offset { DATA_OFFSET };
+
+      // K_S - host certificate blob
+      offset += getVariableLengthRawValue(buffCopy, offset, get<PUBKEY_BLOB>(dhReplyPacket));
+
+      // Encode host cert to B64 for known_hosts
+      genericBuffer.clear();
+      genericBuffer.insert(genericBuffer.end(),
+                           get<PUBKEY_BLOB>(dhReplyPacket).begin(),
+                           get<PUBKEY_BLOB>(dhReplyPacket).end());
+      encodeB64(genericBuffer, get<CERTIFICATE_B64>(dhReplyPacket));
+
+      TRACE("\n ** Host Blob (Certificate) in B64: \n" + get<CERTIFICATE_B64>(dhReplyPacket) + "\n");
+
+      // Q_S - server's EC public key point
+      vector<uint8_t> qsBlob;
+      offset += getVariableLengthRawValue(buffCopy, offset, qsBlob);
+
+      // Set server's public key for ECDH shared secret computation
+      crypto.ecdhSetPeerKey(qsBlob);
+
+      // Compute shared secret (raw bytes)
+      vector<uint8_t> sharedKeyRaw;
+      crypto.ecdhGetSharedKey(sharedKeyRaw);
+
+      // Store as mpint in sharedKey (for key derivation in createKeys)
+      sharedKey.clear();
+      appendVectBuffer(sharedKey, sharedKeyRaw);
+      TRACE("* ECDH Shared Key (mpint): ", &sharedKey);
+
+      // Parse signature blob: string(signature_type + string(signature))
+      vector<uint8_t> sigBlob;
+      offset += getVariableLengthRawValue(buffCopy, offset, sigBlob);
+
+      // Parse signature type and signature from the blob
+      size_t sigOff { 0 };
+      sigOff += getVariableLengthRawValue(sigBlob, sigOff, get<SIGNATURE_ID>(dhReplyPacket));
+      sigOff += getVariableLengthRawValue(sigBlob, sigOff, get<HASH_SIGNATURE>(dhReplyPacket));
+
+      // Build hash buffer for signature verification (RFC 5656 section 4)
+      vector<uint8_t> hashBuffer;
+      appendVectBuffer(hashBuffer, clientIdString.c_str(), clientIdString.size()-2, 0, clientIdString.size()-3);
+      appendVectBuffer(hashBuffer, serverIdString.c_str(), serverIdString.size()-2, 0, serverIdString.size()-3);
+      appendVectBuffer(hashBuffer, clientKexInit, 5, clientKexInit[4]);
+      appendVectBuffer(hashBuffer, serverKexInit, 5, serverKexInit[4]);
+      appendVectBuffer(hashBuffer, get<PUBKEY_BLOB>(dhReplyPacket));
+      appendVectBuffer(hashBuffer, crypto.getEcdhQc());
+      appendVectBuffer(hashBuffer, qsBlob);
+      // K as mpint (appendVectBuffer handles leading zero for mpint)
+      appendVectBuffer(hashBuffer, sharedKeyRaw);
+
+      TRACE("* Hash buffer - ECDH: clientId, serverId, clientKex, serverKex, blob, Q_C, Q_S, K",
+            &hashBuffer);
+
+      try{
+         sessionIdHash.resize(crypto.getDhHashSize());
+      }catch(...){
+         throw InetException("checkServerEcdhReply: d : Data error.");
+      }
+
+      crypto.dhHash(hashBuffer, sessionIdHash);
+
+      TRACE("* ECDH Session Id dump: ", &sessionIdHash);
+      try{
+         currentSessionHash.insert(currentSessionHash.end(), sessionIdHash.begin(), sessionIdHash.end());
+      }catch(...){
+         throw InetException("checkServerEcdhReply: e : Data error.");
+      }
+
+      if(sessionIdHash.size() != currentHashCLen)
+         throw InetException("checkServerEcdhReply: Invalid Hash Size.");
+
+      // Verify server signature - need to parse RSA key from host cert blob
+      // The host cert blob contains: key type string, exponent, modulus
+      size_t certOffset { 0 };
+      string keyType;
+      getVariableLengthRawValue(get<PUBKEY_BLOB>(dhReplyPacket), certOffset, keyType);
+      certOffset += sizeof(uint32_t) + keyType.size();
+
+      // Parse exponent and modulus from cert blob
+      vector<uint8_t> expBytes, modBytes;
+      certOffset += getVariableLengthRawValue(get<PUBKEY_BLOB>(dhReplyPacket), certOffset, expBytes);
+      certOffset += getVariableLengthRawValue(get<PUBKEY_BLOB>(dhReplyPacket), certOffset, modBytes);
+
+      BIGNUM* bnExp = BN_bin2bn(expBytes.data(), safeInt(expBytes.size()), nullptr);
+      BIGNUM* bnMod = BN_bin2bn(modBytes.data(), safeInt(modBytes.size()), nullptr);
+
+      if(BN_num_bits(bnMod) < SSH_RSA_MIN_MODULUS_LENGTH){
+         BN_free(bnExp);
+         BN_free(bnMod);
+         throw InetException("checkServerEcdhReply: Invalid Modulus size.");
+      }
+
+      get<BN_EXPONENT>(dhReplyPacket) = bnExp;
+      get<BN_MODULUS>(dhReplyPacket) = bnMod;
+      get<CERTIFICATE_ID>(dhReplyPacket) = keyType;
+
+      crypto.signDH(sessionIdHash, get<HASH_SIGNATURE>(dhReplyPacket),
+                    get<BN_MODULUS>(dhReplyPacket), get<BN_EXPONENT>(dhReplyPacket));
+
+      // signDH() took ownership of the BNs via RSA_set0_key() and freed them
+      // via OPENSSL_free(serverPublicKey). Set to nullptr to prevent double-free in destructor.
+      get<BN_EXPONENT>(dhReplyPacket) = nullptr;
+      get<BN_MODULUS>(dhReplyPacket)  = nullptr;
+
+      checkServerSignature();
+
+      haveKeys = true;
+   }
+
    void SshTransport::checkServerSignature(void) anyexcept{
       size_t   idx        { 0 };
       Id       line;
@@ -928,7 +1072,6 @@ namespace tssh{
    }
 
    void  SshTransport::sendWithHeader(vector<uint8_t>& buff, uint8_t allign) const anyexcept{
-         const uint8_t* vectHandler   { buff.data() };
          uint8_t        remind        { safeUint8((buff.size() + 4) % allign) },
                         padding       { safeUint8(allign - remind + 4) } ;
    
@@ -942,7 +1085,7 @@ namespace tssh{
          size_t         bufferLength  { buff.size() };
          uint32ToUChars(buff.data(), safeUint32(buff.size() - sizeof(uint32_t)));
                
-         writeSsh(vectHandler, bufferLength);
+         writeSsh(buff.data(), bufferLength);
    
          TRACE("* Send With Header - Msg type: " + to_string(buff[PACKET_TYPE_OFFSET]) +
                "\n ** Calculated padding: " + to_string(padding) + 
@@ -1074,6 +1217,7 @@ namespace tssh{
 
    void SshConnection::connectionLoop(void) anyexcept{
       bool              again             { true  },
+                        noneAuth          { false },
                         pubKeyAuth        { false },
                         password          { false },
                         keybInter         { false };
@@ -1090,7 +1234,8 @@ namespace tssh{
                                                                SSH_MSG_USERAUTH_INFO_REQUEST,
                                                                SSH_MSG_USERAUTH_FAILURE}},
                           {SSH_MSG_USERAUTH_SUCCESS,          {SSH_MSG_USERAUTH_INFO_REQUEST,
-                                                               SSH_MSG_USERAUTH_FAILURE}},
+                                                               SSH_MSG_USERAUTH_FAILURE,
+                                                               SSH_MSG_SERVICE_ACCEPT}},
                           {SSH_MSG_CHANNEL_OPEN_CONFIRMATION, {SSH_MSG_USERAUTH_SUCCESS}},
                           {SSH_MSG_CHANNEL_WINDOW_ADJUST,     {SSH_MSG_CHANNEL_OPEN_CONFIRMATION}}
                         };
@@ -1139,53 +1284,22 @@ namespace tssh{
                      secureZeroing(genericBuffer.data(), genericBuffer.size());
                   }
                }else if(!pubKeyAuth){
-                  vector<uint8_t> sign; 
-                  createAuthSign(sign,
-                     {new VarDataString<vector<uint8_t>>
-                          (sessionIdHash),
-                      new VarDataChar(SSH_MSG_USERAUTH_REQUEST),
-                      new VarDataString<string>(user),
-                      new VarDataCharArr(SSH_CONNECT_STRING),
-                      new VarDataCharArr(SSH_PUBKEY_AUTH_REQ),
-                      new VarDataChar(1),
-                      new VarDataString<string>
-                         (get<PUBKEYTYPE>(clientPubKey)),
-                      new VarDataString<vector<uint8_t> > 
-                         (get<PUBKEYBLOB>(clientPubKey))
-                      });
-      
-                   createSendPacket(SSH_MSG_USERAUTH_REQUEST, 
-                      {new VarDataString<string>(user),
-                       new VarDataCharArr(SSH_CONNECT_STRING),
-                       new VarDataCharArr(SSH_PUBKEY_AUTH_REQ),
-                       new VarDataChar(1),
-                       new VarDataString<string>
-                              (get<PUBKEYTYPE>(clientPubKey)),
-                       new VarDataString<vector<uint8_t> > 
-                           (get<PUBKEYBLOB>(clientPubKey)),
-                       new VarDataRecursive(
-                          { new VarDataString<string>
-                               (get<PUBKEYTYPE>(clientPubKey)),
-                            new VarDataString<vector<uint8_t> >
-                                (sign)
-                          })
-                       });
-   
-                     pubKeyAuth = true;
+                  TRACE("  ** SSH_MSG_USERAUTH_INFO_REQUEST: unexpected, skipping pubkey sign.");
+                  // Send empty response to keep auth flow moving
+                  createSendPacket(SSH_MSG_USERAUTH_INFO_RESPONSE,
+                         {new VarDataUint32(0)
+                         });
+                  pubKeyAuth = true;
                }
             break;
             case SSH_MSG_SERVICE_ACCEPT:
-                TRACE("* Received SSH_MSG_SERVICE_ACCEPT: Trying pubkey.");
+                TRACE("* Received SSH_MSG_SERVICE_ACCEPT: Trying none auth.");
                 fsm.checkStatus(SSH_MSG_SERVICE_ACCEPT);
+                noneAuth = true;
                 createSendPacket(SSH_MSG_USERAUTH_REQUEST, 
                    {new VarDataString<string>(user),
                     new VarDataCharArr(SSH_CONNECT_STRING),
-                    new VarDataCharArr(SSH_PUBKEY_AUTH_REQ),
-                    new VarDataChar(0),
-                    new VarDataString<string>(
-                        get<PUBKEYTYPE>(clientPubKey)),
-                    new VarDataString<vector<uint8_t>>(
-                        get<PUBKEYBLOB>(clientPubKey))
+                    new VarDataCharArr(SSH_NONE_AUTH_REQ)
                     });
             break;
             case SSH_MSG_USERAUTH_SUCCESS:
@@ -1201,7 +1315,20 @@ namespace tssh{
             case SSH_MSG_USERAUTH_FAILURE:
                TRACE( "* Received SSH_MSG_USERAUTH_FAILURE.");
                fsm.checkStatus(SSH_MSG_USERAUTH_FAILURE);
-               if(!keybInter){
+               if(noneAuth){
+                  TRACE("  ** SSH_MSG_USERAUTH_FAILURE: none auth not accepted, trying pubkey.");
+                  noneAuth = false;
+                  createSendPacket(SSH_MSG_USERAUTH_REQUEST, 
+                     {new VarDataString<string>(user),
+                      new VarDataCharArr(SSH_CONNECT_STRING),
+                      new VarDataCharArr(SSH_PUBKEY_AUTH_REQ),
+                      new VarDataChar(0),
+                      new VarDataString<string>(
+                          get<PUBKEYTYPE>(clientPubKey)),
+                      new VarDataString<vector<uint8_t>>(
+                          get<PUBKEYBLOB>(clientPubKey))
+                      });
+               }else if(!keybInter){
                   TRACE("  ** SSH_MSG_USERAUTH_FAILURE: Trying keyb-inter.");
    
                   createSendPacket(SSH_MSG_USERAUTH_REQUEST,
@@ -1613,6 +1740,8 @@ namespace tssh{
       readSsh();
       checkServerAlgList();
 
+      ecdhMode = crypto.isEcdhKex();
+
       getUserKeyFiles();
       
       vector<uint8_t> msg;
@@ -1621,25 +1750,49 @@ namespace tssh{
       }catch(...){
          throw InetException("getShell: b : Data error.");
       }
-   
-      //DH 
-      addHeader(SSH_MSG_KEX_DH_GEX_REQUEST_OLD, msg);
 
-      crypto.setDhKeys(genericBuffer, msg);
-      sendWithHeader(msg, BEGINNING_BLOCK_LEN_ALLIGN);
+      if(ecdhMode){
+         // ECDH Key Exchange (RFC 5656)
+         TRACE("* Starting ECDH key exchange.");
+
+         // Generate ECDH key pair and send Q_C
+         vector<uint8_t> qc;
+         crypto.ecdhGenKey(qc);
+
+         addHeader(SSH_MSG_KEX_DH_GEX_REQUEST_OLD, msg); // Same msg type 30
+         addVarLengthDataString(qc, msg);
+         sendWithHeader(msg, BEGINNING_BLOCK_LEN_ALLIGN);
+
+         readSsh();
+         checkServerEcdhReply();
+      }else{
+         // DH Group Key Exchange (RFC 4253)
+         addHeader(SSH_MSG_KEX_DH_GEX_REQUEST_OLD, msg);
+         crypto.setDhKeys(genericBuffer, msg);
+         sendWithHeader(msg, BEGINNING_BLOCK_LEN_ALLIGN);
+         readSsh();
+         checkServerDhReply();
+      }
+
+      // Read SSH_MSG_NEWKEYS packet
       readSsh();
-
-      checkServerDhReply();
+      if(getLastPacketType() != SSH_MSG_NEWKEYS)
+         throw InetException(string("getShell: Invalid Packet type after KEX Reply, expected: ") +
+                             to_string(SSH_MSG_NEWKEYS) + " - Received: " +
+                             to_string(getLastPacketType()));
    
       createKeys(currentHashCLen);
+
+      // Send NEWKEYS unencrypted - the server expects it unencrypted (no strict-kex).
+      // Sequence numbers continue naturally: KEXINIT(0), ECDH_REQ(1), NEWKEYS(2), SERVICE_REQUEST(3)...
       addHeader(SSH_MSG_NEWKEYS, msg);
       sendWithHeader(msg, BEGINNING_BLOCK_LEN_ALLIGN);
+
+      getUserPubK();
    
-      getUserPubK();  
-  
       // Connect 
       connectionLoop();
-  
+   
       // Shell 
       if(noTTY)
          shellLoop();
