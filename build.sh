@@ -8,5 +8,6 @@ make -f makefile.dist
 
 # ./configure WITH_LTO=yes
 
+make clean
 make
 
