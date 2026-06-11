@@ -313,6 +313,7 @@ namespace tssh{
                                                uint8_t allign)                    const  anyexcept;
          void                   createSendPacket(const uint8_t packetType,
                                       std::initializer_list<VarData*>&& list)            anyexcept; 
+         void                   resetSshCounters(void)                                   noexcept;
    };
 
    using StatusTree  = std::map<unsigned int, std::set<unsigned int>>;
