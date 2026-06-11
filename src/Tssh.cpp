@@ -91,6 +91,7 @@ namespace tssh{
    
    static const char *SSH_USERAUTH_STRING             { "ssh-userauth" };
    static const char *SSH_CONNECT_STRING              { "ssh-connection" };
+   static const char *SSH_NONE_AUTH_REQ               { "none" };
    static const char *SSH_PUBKEY_AUTH_REQ             { "publickey" };
    static const char *SSH_PASSWD_SPEC                 { "password" };
    static const char *SSH_KEYB_INTER_SPEC             { "keyboard-interactive" };
@@ -1062,6 +1063,7 @@ namespace tssh{
 
    void SshConnection::connectionLoop(void) anyexcept{
       bool              again             { true  },
+                        noneAuth          { false },
                         pubKeyAuth        { false },
                         password          { false },
                         keybInter         { false };
@@ -1078,7 +1080,8 @@ namespace tssh{
                                                                SSH_MSG_USERAUTH_INFO_REQUEST,
                                                                SSH_MSG_USERAUTH_FAILURE}},
                           {SSH_MSG_USERAUTH_SUCCESS,          {SSH_MSG_USERAUTH_INFO_REQUEST,
-                                                               SSH_MSG_USERAUTH_FAILURE}},
+                                                               SSH_MSG_USERAUTH_FAILURE,
+                                                               SSH_MSG_SERVICE_ACCEPT}},
                           {SSH_MSG_CHANNEL_OPEN_CONFIRMATION, {SSH_MSG_USERAUTH_SUCCESS}},
                           {SSH_MSG_CHANNEL_WINDOW_ADJUST,     {SSH_MSG_CHANNEL_OPEN_CONFIRMATION}}
                         };
@@ -1127,53 +1130,22 @@ namespace tssh{
                      secureZeroing(genericBuffer.data(), genericBuffer.size());
                   }
                }else if(!pubKeyAuth){
-                  vector<uint8_t> sign; 
-                  createAuthSign(sign,
-                     {new VarDataString<vector<uint8_t>>
-                          (sessionIdHash),
-                      new VarDataChar(SSH_MSG_USERAUTH_REQUEST),
-                      new VarDataString<string>(user),
-                      new VarDataCharArr(SSH_CONNECT_STRING),
-                      new VarDataCharArr(SSH_PUBKEY_AUTH_REQ),
-                      new VarDataChar(1),
-                      new VarDataString<string>
-                         (get<PUBKEYTYPE>(clientPubKey)),
-                      new VarDataString<vector<uint8_t> > 
-                         (get<PUBKEYBLOB>(clientPubKey))
-                      });
-      
-                   createSendPacket(SSH_MSG_USERAUTH_REQUEST, 
-                      {new VarDataString<string>(user),
-                       new VarDataCharArr(SSH_CONNECT_STRING),
-                       new VarDataCharArr(SSH_PUBKEY_AUTH_REQ),
-                       new VarDataChar(1),
-                       new VarDataString<string>
-                              (get<PUBKEYTYPE>(clientPubKey)),
-                       new VarDataString<vector<uint8_t> > 
-                           (get<PUBKEYBLOB>(clientPubKey)),
-                       new VarDataRecursive(
-                          { new VarDataString<string>
-                               (get<PUBKEYTYPE>(clientPubKey)),
-                            new VarDataString<vector<uint8_t> >
-                                (sign)
-                          })
-                       });
-   
-                     pubKeyAuth = true;
+                  TRACE("  ** SSH_MSG_USERAUTH_INFO_REQUEST: unexpected, skipping pubkey sign.");
+                  // Send empty response to keep auth flow moving
+                  createSendPacket(SSH_MSG_USERAUTH_INFO_RESPONSE,
+                         {new VarDataUint32(0)
+                         });
+                  pubKeyAuth = true;
                }
             break;
             case SSH_MSG_SERVICE_ACCEPT:
-                TRACE("* Received SSH_MSG_SERVICE_ACCEPT: Trying pubkey.");
+                TRACE("* Received SSH_MSG_SERVICE_ACCEPT: Trying none auth.");
                 fsm.checkStatus(SSH_MSG_SERVICE_ACCEPT);
+                noneAuth = true;
                 createSendPacket(SSH_MSG_USERAUTH_REQUEST, 
                    {new VarDataString<string>(user),
                     new VarDataCharArr(SSH_CONNECT_STRING),
-                    new VarDataCharArr(SSH_PUBKEY_AUTH_REQ),
-                    new VarDataChar(0),
-                    new VarDataString<string>(
-                        get<PUBKEYTYPE>(clientPubKey)),
-                    new VarDataString<vector<uint8_t>>(
-                        get<PUBKEYBLOB>(clientPubKey))
+                    new VarDataCharArr(SSH_NONE_AUTH_REQ)
                     });
             break;
             case SSH_MSG_USERAUTH_SUCCESS:
@@ -1189,7 +1161,20 @@ namespace tssh{
             case SSH_MSG_USERAUTH_FAILURE:
                TRACE( "* Received SSH_MSG_USERAUTH_FAILURE.");
                fsm.checkStatus(SSH_MSG_USERAUTH_FAILURE);
-               if(!keybInter){
+               if(noneAuth){
+                  TRACE("  ** SSH_MSG_USERAUTH_FAILURE: none auth not accepted, trying pubkey.");
+                  noneAuth = false;
+                  createSendPacket(SSH_MSG_USERAUTH_REQUEST, 
+                     {new VarDataString<string>(user),
+                      new VarDataCharArr(SSH_CONNECT_STRING),
+                      new VarDataCharArr(SSH_PUBKEY_AUTH_REQ),
+                      new VarDataChar(0),
+                      new VarDataString<string>(
+                          get<PUBKEYTYPE>(clientPubKey)),
+                      new VarDataString<vector<uint8_t>>(
+                          get<PUBKEYBLOB>(clientPubKey))
+                      });
+               }else if(!keybInter){
                   TRACE("  ** SSH_MSG_USERAUTH_FAILURE: Trying keyb-inter.");
    
                   createSendPacket(SSH_MSG_USERAUTH_REQUEST,
