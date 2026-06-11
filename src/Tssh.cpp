@@ -300,6 +300,18 @@ namespace tssh{
       cerr << "* Received " << packetsRcvCount << " ssh packets." << '\n' 
            << "* Sent     " << packetsSndCount << " ssh packets." << '\n';
    }
+
+   uint8_t SshTransport::getLastPacketType(void) const noexcept{
+      return buffCopy.at(PACKET_TYPE_OFFSET);
+   }
+
+   uint32_t SshTransport::getSndCount(void) const noexcept{
+      return packetsSndCount;
+   }
+
+   uint32_t SshTransport::getRcvCount(void) const noexcept{
+      return packetsRcvCount;
+   }
   
    void SshTransport::readSsh(void) anyexcept{
       packetsRcvCount++;
@@ -745,15 +757,6 @@ namespace tssh{
 
       checkServerSignature();
 
-      // Read SSH_MSG_NEWKEYS packet (separate read after DH Reply)
-      readSsh();
-      if(buffCopy.at(PACKET_TYPE_OFFSET) != SSH_MSG_NEWKEYS) {
-         throw InetException(string("checkServerDhReply: Invalid Packet type, expected: ") +
-                             to_string(SSH_MSG_NEWKEYS) + " - Received: " +
-                             to_string(buffCopy.at(PACKET_TYPE_OFFSET)));
-      }
-
-      packetsRcvCount++;
       haveKeys = true;
    }
    
@@ -1615,6 +1618,13 @@ namespace tssh{
       readSsh();
 
       checkServerDhReply();
+
+      // Read SSH_MSG_NEWKEYS packet (separate from DH Reply)
+      readSsh();
+      if(getLastPacketType() != SSH_MSG_NEWKEYS)
+         throw InetException(string("getShell: Invalid Packet type after DH Reply, expected: ") +
+                             to_string(SSH_MSG_NEWKEYS) + " - Received: " +
+                             to_string(getLastPacketType()));
    
       createKeys(currentHashCLen);
       addHeader(SSH_MSG_NEWKEYS, msg);

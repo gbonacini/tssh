@@ -301,6 +301,9 @@ namespace tssh{
          const std::string&     getServerId(void)                                 const  noexcept; 
          const std::string&     getClientId(void)                                 const  noexcept; 
          void                   getStatistics(void)                               const  noexcept; 
+         uint8_t                getLastPacketType(void)                          const  noexcept;
+         uint32_t               getSndCount(void)                                const  noexcept;
+         uint32_t               getRcvCount(void)                                const  noexcept; 
          void                   addHeader(uint8_t packetType,                        
                                           std::vector<uint8_t>& buff)             const  anyexcept; 
          void                   sendWithHeader(std::vector<uint8_t>& buff,
