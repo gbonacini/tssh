@@ -20,6 +20,7 @@
 
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 
 #include <algorithm>
 #include <iostream>

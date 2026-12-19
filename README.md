@@ -28,18 +28,22 @@ The program is intended to be used in a *nix environment and it is tested on var
 - Ubuntu 22.04.5 LTS  ARM
 - Ubuntu 22.04.2 LTS  ARM
 - Ubuntu 22.04.4 LTS  X86-64
+- Ubuntu 24.04.5 LTS  X86-64
 - MacOS  14.7.4       ARM 
 - MacOS  13.6.7       ARM 
 - MAcOS  12.6.8       X86-64
+- OpenWrt 25.12.6     OpenWRT One ( see build_opewrt/README.md)
 
 using, as compiler, one in this list:
 
 - gcc version 9.3.0 (Ubuntu 9.3.0-17ubuntu1~20.04)
 - gcc version 11.4.0 (Ubuntu 11.4.0-1ubuntu1~22.04) 
 - gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0
+- gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 - Apple clang version 14.0.3 (clang-1403.0.22.14.1)
 - Apple clang version 15.0.0 (clang-1500.1.0.2.5)
 - Apple clang version 16.0.0 (clang-1600.0.26.6)
+- gcc-14.3.0 ( OpenWRT One )
 
 and, as ssh server, one of the following:
 
@@ -48,7 +52,8 @@ and, as ssh server, one of the following:
 - OpenSSH_8.6p1, LibreSSL 3.3.6  MacOs  12.6.8      x86_64
 - OpenSSH_8.9p1 Ubuntu-3ubuntu0.3, OpenSSL 3.0.2 15 x86_64
 - OpenSSH_8.9p1 Ubuntu-3ubuntu0.7, OpenSSL 3.0.2 15 ARM      
-- OpenSSH_8.9p1 Ubuntu-3ubuntu0.10, OpenSSL 3.0.2 15 Mar 2022
+- OpenSSH_8.9p1 Ubuntu-3ubuntu0.10, OpenSSL 3.0.2 15 x86_64
+- OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 x86_64
 
 The only external dependency is the OpenSSL library, used for the cryptographic functions.
 I could introduce alternatives to OpenSSL in the next versions.
@@ -180,6 +185,12 @@ Fil-c Based Building
 ```shell
  ./configure WITH_FILC=/home/bg/.links/filc++
 ```
+
+OpenWRT
+=======
+
+- This program is compilable for OpenWRT and rested on OpenWrt 25.12.6 ( OpenWRT One);
+- See build_opewrt/README.md for further details. 
 
 Instructions:
 =============

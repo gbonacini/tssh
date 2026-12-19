@@ -111,7 +111,7 @@ namespace inet{
          writeFunc             wFunc;
 
       private:
-         using Timeval=struct timeval;
+         using Timeval=struct ::timeval;
          Timeval               tvMin     { 3,0 },
                                tvMax     { 10,0 };
          fd_set                fdset;
